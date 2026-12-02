@@ -717,15 +717,7 @@ class MesaEntradaController extends Controller
                 ]);
                 $anho = date('Y');
 
-                // Obtener el mayor número de 'nro_mentrada' para el año especificado
-                $maxNroMentrada = MesaEntrada::where('anho', $anho)->max('nro_mentrada');
-
-                // Si no se encuentra ningún registro, establecer el número como 0
-                if (is_null($maxNroMentrada)) {
-                    $maxNroMentrada = 1;
-                } else {
-                    $maxNroMentrada++;
-                }
+                $siguienteNroMentrada = (MesaEntrada::max('nro_mentrada') ?? 0) + 1;
 
                 $fechaAct = date('Y-m-d');
                 $userId = auth()->id();
@@ -735,7 +727,7 @@ class MesaEntradaController extends Controller
                 $mesaEntrada = new MesaEntrada();
 
                 // Asignar cada campo individualmente
-                $mesaEntrada->nro_mentrada = $maxNroMentrada;
+                $mesaEntrada->nro_mentrada = $siguienteNroMentrada;
                 $mesaEntrada->anho = $anho;
                 $mesaEntrada->fecha_recepcion = $request->input('fechaemision');
                 $mesaEntrada->id_origen = $request->input('id_origen');
