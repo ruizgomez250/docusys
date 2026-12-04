@@ -22,6 +22,9 @@ use Illuminate\Contracts\View\View;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
+use Spatie\Permission\PermissionRegistrar;
 use Yajra\DataTables\Facades\DataTables;
 
 
@@ -1101,136 +1104,118 @@ class MesaEntradaController extends Controller
      */
     public function edit($id)
     {
-        try {
-            $mesaEntrada = MesaEntrada::findOrFail($id);
-            $mesaEntrada->fechaemision = Carbon::parse($mesaEntrada->fechaemision)->format('Y-m-d');
-            $origenes = Origen::all();
-            $tiposdoc = TipoDoc::all();
-            $tiposdocr = TipoDocR::all();
-            $destinos = Destino::all();
-            $firmantes = MesaEntradaFirmante::where('id_mentrada', $id)
-                ->with('firmante')
-                ->get()
-                ->pluck('firmante');
-            return view('mesa_entrada.edit', ['origenes' => $origenes, 'tiposDoc' => $tiposdoc, 'tiposDocR' => $tiposdocr, 'destinos' => $destinos, 'mesaEntrada' => $mesaEntrada, 'firmantes' => $firmantes]);
-        } catch (Exception $e) {
-            return redirect()->route('mesaentrada.index')->with('error', 'No se pudo completar la operación.');
+        $mesaEntrada = MesaEntrada::findOrFail($id);
+        [$puedeCabecera, $puedeContenido] = $this->permisosEdicion($mesaEntrada);
+        abort_unless($puedeCabecera || $puedeContenido, 403, 'El registro no está habilitado para edición.');
+
+        return view('mesa_entrada.edit', [
+            'mesaEntrada' => $mesaEntrada,
+            'origenes' => Origen::all(),
+            'tiposDoc' => TipoDoc::all(),
+            'tiposDocR' => TipoDocR::all(),
+            'destinos' => Destino::all(),
+            'firmantes' => $mesaEntrada->firmantes()->get()->map->only(['id', 'cedula', 'nombre', 'telefono', 'correo'])->all(),
+            'puedeCabecera' => $puedeCabecera,
+            'puedeContenido' => $puedeContenido,
+        ]);
+    }
+
+    private function permisosEdicion(MesaEntrada $mesaEntrada): array
+    {
+        if ((int) $mesaEntrada->estado !== 1 && (int) $mesaEntrada->modificar !== 1) {
+            return [false, false];
         }
+
+        $user = Auth::user();
+        $permisoCabecera = 'Editar Cabecera Mesa Entrada';
+        $permisoContenido = 'Editar Contenido Mesa Entrada';
+        $permisosConfigurados = app(PermissionRegistrar::class)->getPermissions()
+            ->where('guard_name', 'web')->whereIn('name', [$permisoCabecera, $permisoContenido]);
+
+        if ($permisosConfigurados->isEmpty()) {
+            $puedeEditar = $user->can('Mesa de Entrada');
+
+            return [$puedeEditar, $puedeEditar];
+        }
+
+        $cabecera = $user->can($permisoCabecera);
+        $contenido = $user->can($permisoContenido);
+
+        return [$cabecera, $contenido];
     }
 
     public function update(Request $request, $id)
     {
-        try {
-            $user = Auth::user();
-            $puedeCabecera = $user->can('Editar Cabecera Mesa Entrada');
-            $puedeContenido = $user->can('Editar Contenido Mesa Entrada');
+        DB::transaction(function () use ($request, $id) {
+            $mesaEntrada = MesaEntrada::lockForUpdate()->findOrFail($id);
+            [$puedeCabecera, $puedeContenido] = $this->permisosEdicion($mesaEntrada);
+            abort_unless($puedeCabecera || $puedeContenido, 403, 'El registro no está habilitado para edición.');
 
-            if (!$puedeCabecera && !$puedeContenido) {
-                return redirect()->route('mesaentrada.index')->with('error', 'No tiene permisos para editar.');
+            if ($puedeCabecera) {
+                $cabecera = $request->validate([
+                    'fecha_recepcion' => 'required|date_format:Y-m-d',
+                    'id_origen' => 'required|integer|exists:' . (new Origen)->getTable() . ',id',
+                    'id_tipo_doc' => 'required|integer|exists:' . (new TipoDoc)->getTable() . ',id',
+                    'id_tipo_docr' => 'nullable|integer|exists:' . (new TipoDocR)->getTable() . ',id',
+                    'id_destino' => 'required|integer|exists:' . (new Destino)->getTable() . ',id',
+                ]);
+                $mesaEntrada->fill($cabecera);
+
+                if ($mesaEntrada->isDirty('id_destino')) {
+                    $destino = Destino::findOrFail($cabecera['id_destino']);
+                    MapaRecorrido::where('id_mentrada', $mesaEntrada->id)
+                        ->update(['id_destino' => $destino->id]);
+
+                    RecorridoDoc::where('id_mentrada', $mesaEntrada->id)
+                        ->where('descripcion', 'like', 'Recepcionado: %')
+                        ->oldest('id')->first()
+                        ?->update(['descripcion' => 'Recepcionado: ' . $destino->nombre]);
+                }
             }
 
-            DB::transaction(function () use ($request, $id, $puedeCabecera, $puedeContenido) {
-                $mesaEntrada = MesaEntrada::findOrFail($id);
+            if ($puedeContenido) {
+                $contenido = $request->validate([
+                    'observacion' => 'nullable|string',
+                    'duplicado' => 'nullable|string',
+                    'editar_firmantes' => 'required|accepted',
+                    'firmantes' => 'sometimes|array',
+                    'firmantes.*.id' => 'required|integer|min:0',
+                    'firmantes.*.nombre' => 'required|string|max:255',
+                    'firmantes.*.cedula' => 'nullable|string|max:255',
+                    'firmantes.*.telefono' => 'nullable|string|max:255',
+                    'firmantes.*.correo' => 'nullable|email|max:255',
+                ]);
 
-                if ($puedeCabecera) {
-                    $cabeceraData = $request->validate([
-                        'id_origen' => 'required|integer',
-                        'id_tipo_doc' => 'required|integer',
-                        'id_tipo_docr' => 'required|integer',
-                        'id_destino' => 'required|integer',
-                    ]);
-
-                    $mesaEntrada->update([
-                        'id_origen' => $cabeceraData['id_origen'],
-                        'id_tipo_doc' => $cabeceraData['id_tipo_doc'],
-                        'id_tipo_docr' => $cabeceraData['id_tipo_docr'],
-                        'id_destino' => $cabeceraData['id_destino'],
-                        'modificar' => 0,
-                    ]);
-
-                    MapaRecorrido::where('id_mentrada', $mesaEntrada->id)
-                        ->update(['id_destino' => $cabeceraData['id_destino']]);
-
-                    date_default_timezone_set('America/Argentina/Buenos_Aires');
-
-                    $destino = Destino::find($cabeceraData['id_destino']);
-                    RecorridoDoc::where('id_mentrada', $mesaEntrada->id)
-                        ->latest()
-                        ->first()
-                        ->update(['descripcion' => 'Recepcionado: ' . $destino->nombre]);
-                }
-
-                if ($puedeContenido) {
-                    $contenidoData = $request->validate([
-                        'observacion' => 'nullable|string',
-                        'idfirmante' => 'required|array',
-                        'cedula' => 'required|array',
-                        'nombre' => 'required|array',
-                        'telefono' => 'required|array',
-                        'email.*' => 'nullable|email',
-                    ]);
-
-                    $mesaEntrada->update([
-                        'observacion' => $contenidoData['observacion'],
-                        'modificar' => 0,
-                    ]);
-
-                    $currentFirmantes = MesaEntradaFirmante::where('id_mentrada', $mesaEntrada->id)
-                        ->pluck('id_firmante')
-                        ->toArray();
-
-                    $newFirmantes = $contenidoData['idfirmante'];
-                    $firmantesToDelete = array_diff($currentFirmantes, $newFirmantes);
-
-                    if (!empty($firmantesToDelete)) {
-                        MesaEntradaFirmante::whereIn('id_firmante', $firmantesToDelete)
-                            ->where('id_mentrada', $mesaEntrada->id)
-                            ->delete();
+                $mesaEntrada->fill(array_intersect_key($contenido, array_flip(['observacion', 'duplicado'])));
+                $ids = [];
+                foreach ($contenido['firmantes'] ?? [] as $index => $datos) {
+                    $firmante = $datos['id'] ? Firmante::find($datos['id']) : new Firmante();
+                    if (!$firmante) {
+                        throw ValidationException::withMessages([
+                            "firmantes.$index.id" => 'El firmante seleccionado ya no existe.',
+                        ]);
                     }
 
-                    foreach ($contenidoData['idfirmante'] as $index => $idfirmante) {
-                        if ($idfirmante == 0) {
-                            $firmanteData = [
-                                'nombre' => $contenidoData['nombre'][$index],
-                                'cedula' => $contenidoData['cedula'][$index],
-                                'telefono' => $contenidoData['telefono'][$index],
-                            ];
+                    $request->validate([
+                        "firmantes.$index.correo" => [
+                            'nullable',
+                            Rule::unique($firmante->getTable(), 'correo')->ignore($firmante->id),
+                        ],
+                    ]);
 
-                            if (isset($contenidoData['email'][$index])) {
-                                $firmanteData['correo'] = $contenidoData['email'][$index];
-                            }
-
-                            $firmante = Firmante::create($firmanteData);
-                        } else {
-                            $firmante = Firmante::find($idfirmante);
-                            if ($firmante) {
-                                $firmante->update([
-                                    'nombre' => $contenidoData['nombre'][$index],
-                                    'cedula' => $contenidoData['cedula'][$index],
-                                    'telefono' => $contenidoData['telefono'][$index],
-                                    'correo' => $contenidoData['email'][$index] ?? null,
-                                ]);
-                            }
-                        }
-
-                        if ($firmante) {
-                            MesaEntradaFirmante::updateOrCreate(
-                                ['id_mentrada' => $mesaEntrada->id, 'id_firmante' => $firmante->id],
-                                ['created_at' => now(), 'updated_at' => now()]
-                            );
-                        }
-                    }
+                    unset($datos['id']);
+                    $firmante->fill($datos)->save();
+                    $ids[] = $firmante->id;
                 }
-            });
+                $mesaEntrada->firmantes()->sync($ids);
+            }
 
-            return redirect()->route('mesaentrada.index')->with('success', 'Mesa de Entrada actualizada exitosamente.');
-        } catch (Exception $e) {
-            return redirect()->route('mesaentrada.index')->with('error', 'No se pudo completar la operación.');
-        }
+            $mesaEntrada->modificar = 0;
+            $mesaEntrada->save();
+        });
+
+        return redirect()->route('mesaentrada.index')->with('success', 'Mesa de Entrada actualizada exitosamente.');
     }
-
-
-
 
     /**
      * Display the specified resource.
